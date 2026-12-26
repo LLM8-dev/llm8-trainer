@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright Logically Magic Inc. <hello@logicallymagic.com>
+# SPDX-FileCopyrightText: Copyright Hamid Jahanzad <Hamid@Jahanzad.com>
+# SPDX-FileCopyrightText: Copyright Contributors to the LLM8:Trainer
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "trainer"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/LLM8-dev/llm8-trainer"
+description = "Hand-written transformer: train, score, write"
+rust-version = "1.85"
+
+[lib]
+name = "trainer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "trainer"
+path = "src/main.rs"
+
+[dependencies]
+rand = "0.8"
+memmap2 = "0.9"
+# Kernel dependency pinned by git tag (LLM8 repo split - no local path deps).
+cuda = { git = "https://github.com/LLM8-dev/llm8-cuda", tag = "cuda-v0.1.0" }
