@@ -372,6 +372,12 @@ impl Model {
         let count = targets.iter().filter(|&&v| v != IGNORE_TARGET).count();
         assert!(count > 0, "forward_backward: no counted target rows");
         let inv_n = 1.0 / count as f32;
+        // Prefix mask (VIS V-5): rows before n_img attend to every prefix
+        // row; n_img == 0 is the plain causal mask.
+        let n_img = match &route {
+            EmbedRoute::Mixed { n_img, .. } => *n_img,
+            EmbedRoute::Text => 0,
+        };
 
         // ---- forward, caching per layer ----
         let mut caches: Vec<LayerCache> = Vec::with_capacity(self.cfg.layers);
@@ -414,9 +420,11 @@ impl Model {
                     let base = head * hd;
                     for i in 0..t {
                         let qi = (seq * t + i) * 3 * d;
-                        // logits over j<=i
+                        // prefix mask (VIS V-5): image rows see every prefix
+                        // row, all later rows stay causal.
+                        let lim = if n_img > 0 && i < n_img { n_img - 1 } else { i };
                         let mut logits = vec![0.0f32; t];
-                        for j in 0..=i {
+                        for j in 0..=lim {
                             let mut dot = 0.0;
                             for c in 0..hd {
                                 dot += qkv.data[qi + base + c]
@@ -425,23 +433,23 @@ impl Model {
                             logits[j] = dot * scale;
                         }
                         // softmax (we recompute identical values in backward)
-                        let mx = logits[..=i]
+                        let mx = logits[..=lim]
                             .iter()
                             .cloned()
                             .fold(f32::NEG_INFINITY, f32::max);
                         let mut sum = 0.0;
-                        for j in 0..=i {
+                        for j in 0..=lim {
                             logits[j] = (logits[j] - mx).exp();
                             sum += logits[j];
                         }
                         let inv_sum = 1.0 / sum;
-                        for j in 0..=i {
+                        for j in 0..=lim {
                             logits[j] *= inv_sum;
                         }
                         // weighted sum of v
                         for c in 0..hd {
                             let mut acc = 0.0;
-                            for j in 0..=i {
+                            for j in 0..=lim {
                                 acc +=
                                     logits[j] * qkv.data[(seq * t + j) * 3 * d + 2 * d + base + c];
                             }
@@ -651,9 +659,11 @@ impl Model {
                 for head in 0..h {
                     let base = head * hd;
                     for i in 0..t {
-                        // recompute probs p[j] for j<=i
+                        // prefix mask (VIS V-5), same as forward
+                        let lim = if n_img > 0 && i < n_img { n_img - 1 } else { i };
+                        // recompute probs p[j] for j<=lim
                         let mut logits = vec![0.0f32; t];
-                        for j in 0..=i {
+                        for j in 0..=lim {
                             let mut dot = 0.0;
                             for c in 0..hd {
                                 dot += cache.qkv.data[(seq * t + i) * 3 * d + base + c]
@@ -661,20 +671,20 @@ impl Model {
                             }
                             logits[j] = dot * scale;
                         }
-                        let mx = logits[..=i]
+                        let mx = logits[..=lim]
                             .iter()
                             .cloned()
                             .fold(f32::NEG_INFINITY, f32::max);
                         let mut sum = 0.0;
-                        for j in 0..=i {
+                        for j in 0..=lim {
                             logits[j] = (logits[j] - mx).exp();
                             sum += logits[j];
                         }
                         let inv_sum = 1.0 / sum;
-                        let p: Vec<f32> = logits[..=i].iter().map(|&v| v * inv_sum).collect();
+                        let p: Vec<f32> = logits[..=lim].iter().map(|&v| v * inv_sum).collect();
                         // d_scores[j] = sum_c d_attn_out[i,c] * v[j,c]
                         let mut d_scores = vec![0.0f32; t];
-                        for j in 0..=i {
+                        for j in 0..=lim {
                             let mut acc = 0.0;
                             for c in 0..hd {
                                 acc += d_attn_out.data[(seq * t + i) * d + base + c]
@@ -683,14 +693,14 @@ impl Model {
                             d_scores[j] = acc;
                         }
                         // softmax backward: d_pre[j] = p_j * (d_scores_j - sum_k p_k d_scores_k)
-                        let rowsum: f32 = (0..=i).map(|j| p[j] * d_scores[j]).sum();
+                        let rowsum: f32 = (0..=lim).map(|j| p[j] * d_scores[j]).sum();
                         let mut d_pre = vec![0.0f32; t];
-                        for j in 0..=i {
+                        for j in 0..=lim {
                             d_pre[j] = p[j] * (d_scores[j] - rowsum);
                         }
                         // d_q_i = sum_j d_pre[j] * k_j * scale
                         // d_k_j = sum_i d_pre[j] * q_i * scale  (accumulate into row j)
-                        for j in 0..=i {
+                        for j in 0..=lim {
                             let dps = d_pre[j] * scale;
                             for c in 0..hd {
                                 let qv = cache.qkv.data[(seq * t + i) * 3 * d + base + c];
@@ -701,7 +711,7 @@ impl Model {
                         }
                         // d_v_j = sum_i p[i][j] * d_attn_out[i]
                         // (v is at offset 2*d; no scaling, no softmax backward)
-                        for j in 0..=i {
+                        for j in 0..=lim {
                             let pij = p[j];
                             for c in 0..hd {
                                 d_qkv.data[(seq * t + j) * 3 * d + 2 * d + base + c] +=

@@ -471,7 +471,8 @@ fn run_vision(
             .unwrap_or_else(|e| panic!("batch at step {step}: {e}"));
 
         let loss = if let Some(g) = gpu.as_mut() {
-            g.train_step_vision(&b.ids, &b.targets, &b.patches, &mut gopt)
+            // VIS V-6: device patchify keeps the pixel upload on device.
+            g.train_step_vision_pixels(&b.ids, &b.targets, &b.pixels, &mut gopt)
                 .unwrap_or_else(|e| panic!("gpu vision step failed at {step}: {e}"))
         } else {
             model.zero_grads();
@@ -571,7 +572,7 @@ fn vision_validation_loss(
     };
     match gpu.as_mut() {
         Some(g) => g
-            .eval_loss_vision(&b.ids, &b.targets, &b.patches)
+            .eval_loss_vision_pixels(&b.ids, &b.targets, &b.pixels)
             .unwrap_or(f32::NAN),
         None => {
             model.zero_grads();

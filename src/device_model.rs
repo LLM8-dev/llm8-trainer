@@ -339,6 +339,102 @@ impl DeviceModel {
         )
     }
 
+    /// Device forward + backward taking raw pixels (VIS V-6): the patch rows
+    /// are produced by the `patchify_rows` kernel instead of the host.
+    pub fn forward_backward_vision_pixels(
+        &mut self,
+        ids: &[usize],
+        targets: &[usize],
+        pixels: &[f32],
+    ) -> Result<f32, String> {
+        let cfg = self.cfg.clone();
+        let t = cfg.max_seq;
+        let batch = ids.len() / t;
+        let spec = match self.vision.as_ref() {
+            Some(v) => v.spec,
+            None => return Err("forward_backward_vision_pixels: no vision head".into()),
+        };
+        let d_pixels = GpuBuffer::from_slice(&self.dev, pixels)?;
+        let d_patches = self.sup.patchify(
+            &self.dev, &d_pixels, batch, spec.img_h, spec.img_w, spec.img_c, spec.patch,
+        )?;
+        let patches_host = d_patches.to_vec(&self.dev)?;
+        let patches = Mat {
+            rows: batch * spec.n_img(),
+            cols: spec.patch_dim(),
+            data: patches_host,
+        };
+        // Keep the device-side patch buffer for the backward matmul; the
+        // host Mat is only needed for the generic entry point.
+        let _ = &patches;
+        self.forward_backward_vision_with_buf(ids, targets, &d_patches, &patches, spec)
+    }
+
+    fn forward_backward_vision_with_buf(
+        &mut self,
+        ids: &[usize],
+        targets: &[usize],
+        d_patches: &GpuBuffer,
+        patches: &Mat,
+        spec: VisionSpec,
+    ) -> Result<f32, String> {
+        let cfg = self.cfg.clone();
+        let t = cfg.max_seq;
+        let d = cfg.dim;
+        let batch = ids.len() / t;
+        let n_img = spec.n_img();
+        let pd = spec.patch_dim();
+
+        let prefix = self.mm.forward(
+            &self.dev,
+            d_patches,
+            &self.vision.as_ref().unwrap().w_img,
+            batch * n_img,
+            pd,
+            d,
+            false,
+            false,
+        )?;
+        let ids_i32: Vec<i32> = ids.iter().map(|&v| v as i32).collect();
+        let x = self.sup.gather_mixed(
+            &self.dev,
+            &self.wte,
+            &ids_i32,
+            &prefix,
+            ids.len(),
+            d,
+            t,
+            n_img,
+        )?;
+        let tgts: Vec<i32> = targets
+            .iter()
+            .map(|&v| {
+                if v == crate::vision::IGNORE_TARGET {
+                    -1
+                } else {
+                    v as i32
+                }
+            })
+            .collect();
+        let count = tgts.iter().filter(|&&v| v >= 0).count();
+        assert!(count > 0, "vision: no counted target rows");
+        let n = ids.len();
+        self.forward_backward_dense(
+            x,
+            &ids_i32,
+            &tgts,
+            n,
+            t,
+            count,
+            Some(VisionBackward {
+                patches,
+                d_patches,
+                n_img,
+                pd,
+            }),
+        )
+    }
+
     /// Shared device forward + backward core. `count` is the number of
     /// counted target rows (`tgts[v] < 0` rows are ignored); `vision` is
     /// present when the input had an image prefix.
@@ -391,7 +487,10 @@ impl DeviceModel {
             )?;
             self.rope.forward_qkv(dev, &mut qkv, n, h, hd, t)?;
 
-            let attn_out = self.attn.forward(dev, &qkv, l, t, h, hd)?;
+            let n_img_prefix = vision.as_ref().map(|v| v.n_img).unwrap_or(0);
+            let attn_out = self
+                .attn
+                .forward_prefix(dev, &qkv, l, t, h, hd, n_img_prefix)?;
             let proj =
                 self.mm
                     .forward(dev, &attn_out, &self.layers[li].w_o, n, d, d, false, false)?;
@@ -534,8 +633,18 @@ impl DeviceModel {
             let d_attn =
                 self.mm
                     .forward(dev, &d_post, &self.layers[li].w_o, n, d, d, false, true)?;
-            self.attn
-                .backward(dev, &d_attn, &c.qkv, &mut d_qkv, l, t, h, hd)?;
+            let n_img_prefix = vision.as_ref().map(|v| v.n_img).unwrap_or(0);
+            self.attn.backward_prefix(
+                dev,
+                &d_attn,
+                &c.qkv,
+                &mut d_qkv,
+                l,
+                t,
+                h,
+                hd,
+                n_img_prefix,
+            )?;
             self.rope.backward_qkv(dev, &mut d_qkv, n, h, hd, t)?;
 
             // --- qkv proj / norm1 ---
@@ -821,6 +930,30 @@ impl DeviceModel {
         patches: &Mat,
     ) -> Result<f32, String> {
         self.forward_backward_vision(ids, targets, patches)
+    }
+
+    /// Full vision training step from raw pixels (VIS V-6): device patchify
+    /// feeds the prefix projection, then AdamW including `w_img`.
+    pub fn train_step_vision_pixels(
+        &mut self,
+        ids: &[usize],
+        targets: &[usize],
+        pixels: &[f32],
+        opt: &mut OptParams,
+    ) -> Result<f32, String> {
+        let loss = self.forward_backward_vision_pixels(ids, targets, pixels)?;
+        self.adamw_update(opt)?;
+        Ok(loss)
+    }
+
+    /// Held-out vision loss from raw pixels (VIS V-6).
+    pub fn eval_loss_vision_pixels(
+        &mut self,
+        ids: &[usize],
+        targets: &[usize],
+        pixels: &[f32],
+    ) -> Result<f32, String> {
+        self.forward_backward_vision_pixels(ids, targets, pixels)
     }
 
     /// Copy all parameters back to a CPU model.

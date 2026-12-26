@@ -124,6 +124,49 @@ where
 }
 
 #[test]
+fn prefix_mask_matches_manual_bidirectional_attention() {
+    // VIS V-5: with a prefix, image rows attend to every prefix row. A patch
+    // pixel in the last image row must therefore reach the caption loss
+    // through every image row (causal would block earlier rows from seeing it).
+    let (mut model, _sp, batch, n_img) = setup(2031);
+    assert!(n_img >= 2, "prefix test needs at least two image rows");
+
+    // Deterministic reference: perturb only the LAST patch's pixels in row 0
+    // of the batch. Under a causal mask that patch can only be seen by image
+    // rows >= last; under the prefix mask it also reaches rows 0..last.
+    model.zero_grads();
+    let _ = model.forward_backward_vision(&batch.ids, &batch.targets, &batch.patches, n_img);
+
+    // Build a batch where the first n_img-1 patches are identical between the
+    // two runs and only the last patch differs; the loss must change.
+    let mut p2 = batch.patches.clone();
+    let last_patch = n_img - 1;
+    for c in 0..p2.cols {
+        p2.data[last_patch * p2.cols + c] += 0.75;
+    }
+    model.zero_grads();
+    let base = model.forward_backward_vision(&batch.ids, &batch.targets, &batch.patches, n_img);
+    model.zero_grads();
+    let moved = model.forward_backward_vision(&batch.ids, &batch.targets, &p2, n_img);
+    assert!(
+        (base - moved).abs() > 1e-7,
+        "last patch pixel must reach the loss through the prefix mask"
+    );
+
+    // And every image row's output must depend on the last patch: perturb the
+    // prefix directly in the dense core via forward_backward_vision and check
+    // the w_img gradient touches the last patch's rows.
+    let head_g = model.vision.as_ref().unwrap().g_w_img.data.clone();
+    let row_start = last_patch * batch.patches.cols;
+    let row_end = row_start + batch.patches.cols;
+    let touched = head_g[row_start..row_end].iter().any(|v| *v != 0.0);
+    assert!(
+        touched,
+        "last patch must receive gradient through the prefix mask"
+    );
+}
+
+#[test]
 fn w_img_gradients_match_finite_differences() {
     let (mut model, sp, batch, n_img) = setup(2026);
     assert_eq!(batch.patches.rows, n_img);

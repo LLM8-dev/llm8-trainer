@@ -205,6 +205,9 @@ pub fn read_dataset(path: &Path) -> Result<(VisionSpec, Vec<VisionSample>), Stri
 pub struct ImageBatch {
     /// Patch rows for every sample: `[batch * n_img, patch_dim]`.
     pub patches: Mat,
+    /// Raw pixels for every sample: `[batch * img_h * img_w * img_c]`,
+    /// concatenated in sample order (VIS V-6 device patchify input).
+    pub pixels: Vec<f32>,
     /// Token ids per row: `[batch * max_seq]` (image rows carry `img_id`).
     pub ids: Vec<usize>,
     /// Targets per row; `IGNORE_TARGET` for image and padding rows.
@@ -232,6 +235,7 @@ pub fn make_batch(
         ));
     }
     let mut patch_data = Vec::with_capacity(samples.len() * n_img * pd);
+    let mut pixel_data = Vec::with_capacity(samples.len() * spec.pixels());
     let mut ids = Vec::with_capacity(samples.len() * max_seq);
     let mut targets = Vec::with_capacity(samples.len() * max_seq);
     let mut count = 0usize;
@@ -244,6 +248,7 @@ pub fn make_batch(
             ));
         }
         patchify_into(spec, &s.pixels, &mut patch_data);
+        pixel_data.extend_from_slice(&s.pixels);
         let cap = tok.encode(&s.caption);
         if cap.len() < 2 {
             return Err(format!(
@@ -296,6 +301,7 @@ pub fn make_batch(
             cols: pd,
             data: patch_data,
         },
+        pixels: pixel_data,
         ids,
         targets,
         count,

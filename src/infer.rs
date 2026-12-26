@@ -153,7 +153,7 @@ impl Model {
                 x.data[row * d + c] = self.wte.get(id, c);
             }
         }
-        self.logits_last_emb(&x)
+        self.logits_last_emb(&x, 0)
     }
 
     /// Vision prefix inference (VIS §5.6): `prefix` is `[n_img, dim]` and is
@@ -168,8 +168,12 @@ impl Model {
         let start = total.saturating_sub(t);
         let n = total - start;
         let mut x = Mat::zeros(n, d);
+        let mut n_img = 0usize;
         for row in start..total {
             if row < prefix.rows {
+                // Prefix rows visible in the window keep the prefix mask;
+                // once the window has cropped past them there is no prefix.
+                n_img += 1;
                 for c in 0..d {
                     x.data[(row - start) * d + c] = prefix.data[row * d + c];
                 }
@@ -180,11 +184,13 @@ impl Model {
                 }
             }
         }
-        self.logits_last_emb(&x)
+        self.logits_last_emb(&x, n_img)
     }
 
     /// Dense forward from precomputed row embeddings, logits for the last row.
-    pub fn logits_last_emb(&self, x_emb: &Mat) -> Vec<f32> {
+    /// `n_img` is the number of prefix rows at the start of the window
+    /// (VIS V-5); 0 is plain causal attention.
+    pub fn logits_last_emb(&self, x_emb: &Mat, n_img: usize) -> Vec<f32> {
         let d = self.cfg.dim;
         let h = self.cfg.heads;
         let hd = d / h;
@@ -229,8 +235,10 @@ impl Model {
             for head in 0..h {
                 let base = head * hd;
                 for i in 0..n {
+                    // prefix mask (VIS V-5): image rows see every prefix row
+                    let lim = if n_img > 0 && i < n_img { n_img - 1 } else { i };
                     let mut logits = vec![0.0f32; n];
-                    for j in 0..=i {
+                    for j in 0..=lim {
                         let mut dot = 0.0;
                         for c in 0..hd {
                             dot +=
@@ -238,19 +246,19 @@ impl Model {
                         }
                         logits[j] = dot * scale;
                     }
-                    let mx = logits[..=i]
+                    let mx = logits[..=lim]
                         .iter()
                         .cloned()
                         .fold(f32::NEG_INFINITY, f32::max);
                     let mut sum = 0.0;
-                    for v in logits[..=i].iter_mut() {
+                    for v in logits[..=lim].iter_mut() {
                         *v = (*v - mx).exp();
                         sum += *v;
                     }
                     let inv = 1.0 / sum;
                     for c in 0..hd {
                         let mut acc = 0.0;
-                        for j in 0..=i {
+                        for j in 0..=lim {
                             acc += logits[j] * qkv.data[j * 3 * d + 2 * d + base + c];
                         }
                         attn_out.data[i * d + base + c] = acc * inv;

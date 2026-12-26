@@ -157,3 +157,85 @@ fn gpu_vision_step_matches_cpu() {
         "patch data did not reach the loss: {cpu_loss} vs {zero_loss}"
     );
 }
+
+#[test]
+fn gpu_vision_pixels_step_matches_cpu() {
+    // VIS V-6: the device patchify path must produce the same step as the
+    // host patchify path at identical weights.
+    let sp = spec();
+    let cfg = Config {
+        vocab: 258,
+        dim: 16,
+        heads: 2,
+        layers: 2,
+        max_seq: 8,
+        ffn_mult: 2,
+    };
+    let mut cpu_model = Model::new_with_vision(&cfg, sp);
+    let mut s = 4242u64;
+    let mut nxt = || {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((s >> 33) as f32 / (1u64 << 31) as f32) - 1.0
+    };
+    for v in cpu_model.wte.data.iter_mut() {
+        *v = nxt() * 0.3;
+    }
+    for lp in cpu_model.params.iter_mut() {
+        for t in [
+            &mut lp.w_qkv.data,
+            &mut lp.w_o.data,
+            &mut lp.w1.data,
+            &mut lp.w3.data,
+            &mut lp.w2.data,
+        ] {
+            for v in t.iter_mut() {
+                *v = nxt() * 0.3;
+            }
+        }
+    }
+    if let Some(vh) = cpu_model.vision.as_mut() {
+        for v in vh.w_img.data.iter_mut() {
+            *v = nxt() * 0.3;
+        }
+    }
+    let mut gpu = match DeviceModel::from_cpu(&cpu_model) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            return;
+        }
+    };
+
+    let img_id = cfg.vocab - 2;
+    let pad_id = cfg.vocab - 1;
+    let samples = vec![VisionSample {
+        caption: "ab".into(),
+        pixels: (0..sp.pixels())
+            .map(|i| ((i * 7) % 19) as f32 / 9.0 - 1.0)
+            .collect(),
+    }];
+    let batch = make_batch(&sp, &tok(), &samples, img_id, pad_id, cfg.max_seq).unwrap();
+    let n_img = sp.n_img();
+
+    cpu_model.zero_grads();
+    let cpu_loss =
+        cpu_model.forward_backward_vision(&batch.ids, &batch.targets, &batch.patches, n_img);
+    let gpu_loss = gpu
+        .forward_backward_vision_pixels(&batch.ids, &batch.targets, &batch.pixels)
+        .expect("gpu vision pixel step");
+    let rel_loss = (cpu_loss - gpu_loss).abs() / cpu_loss.abs().max(1e-8);
+    eprintln!("pixel-path loss: cpu {cpu_loss:.6} gpu {gpu_loss:.6} rel {rel_loss:.2e}");
+    assert!(rel_loss < 1e-4, "pixel-path loss mismatch: {rel_loss}");
+
+    let cpu_w = cpu_model.vision.as_ref().unwrap().g_w_img.data.clone();
+    let gpu_w = gpu
+        .vision
+        .as_ref()
+        .unwrap()
+        .g_w_img
+        .to_vec(&gpu.dev)
+        .unwrap();
+    let rw = rel(&cpu_w, &gpu_w);
+    eprintln!("pixel-path g_w_img rel {rw:.2e}");
+    assert!(rw < 1e-3, "pixel-path g_w_img rel {rw}");
+}

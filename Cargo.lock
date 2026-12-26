@@ -11,7 +11,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "cuda"
 version = "0.1.0"
-source = "git+https://github.com/LLM8-dev/llm8-cuda?tag=cuda-v0.2.0#4f1a1f53523a5dd316eefba0876902469939acb8"
+source = "git+https://github.com/LLM8-dev/llm8-cuda?tag=cuda-v0.3.0#dac0a6bfac33d131f5bde9cae004fbcee4306752"
 dependencies = [
  "cudarc",
 ]
