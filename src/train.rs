@@ -202,7 +202,7 @@ pub fn run() {
     // The corpus is ordered by source file (curated samples, then crates
     // alphabetically), so consecutive sequence slices come from very different
     // distributions. Sampling whole sequences in that order made batch loss
-    // oscillate wildly (train loss 0.3 -> 5.0) and obscured real progress  - 
+    // oscillate wildly (train loss 0.3 -> 5.0) and obscured real progress  -
     // what looked like an optimizer divergence was batch variance.
     //
     // Build one shuffled sequence order and cycle through it. Deterministic so
