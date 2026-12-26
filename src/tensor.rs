@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Minimal hand-written dense tensor: row-major f32 buffer.
-//! No ML crates — just vec![f32] and loops, per Path 2.
+//! No ML crates - just vec![f32] and loops, per Path 2.
 
 /// Dense 2-D tensor, row-major.
 #[derive(Debug, Clone)]

@@ -6,7 +6,7 @@
 //! GPU training step: all parameters resident on device, whole forward and
 //! backward chained through the verified kernels in `cuda::kernels`.
 //!
-//! Mirrors `Model::forward_backward` in model.rs exactly — same math, layout,
+//! Mirrors `Model::forward_backward` in model.rs exactly - same math, layout,
 //! and scaling (loss divided by n rows). The CPU implementation remains the
 //! oracle; `tests/gpu_step.rs` compares the two on tiny configs.
 

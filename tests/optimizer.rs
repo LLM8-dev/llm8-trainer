@@ -6,10 +6,10 @@
 //! AdamW unit tests: the two bugs that shipped silently.
 //!
 //! 1. `step` was incremented inside `step_vec`, which is called once per
-//!    parameter tensor (~30x per training step) — so bias correction was wrong
+//!    parameter tensor (~30x per training step) - so bias correction was wrong
 //!    for every tensor after the first.
 //! 2. m/v moments were two Vecs on the optimizer, reallocated whenever the
-//!    parameter length changed — so state never persisted per tensor.
+//!    parameter length changed - so state never persisted per tensor.
 
 use trainer::optimizer::AdamW;
 

@@ -25,7 +25,7 @@ pub struct AdamW {
     /// These used to be two Vecs on the optimizer, reallocated whenever the
     /// parameter length changed. Because `step_vec` is called once per tensor
     /// (wte, final_norm, then every layer's 7 tensors), the moments were wiped
-    /// and shared between unrelated tensors — AdamW state never persisted.
+    /// and shared between unrelated tensors - AdamW state never persisted.
     groups: HashMap<String, Moments>,
 }
 

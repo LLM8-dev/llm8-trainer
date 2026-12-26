@@ -746,7 +746,7 @@ mod tests {
         }
         eprintln!("first {first:.4} -> last {last:.4}");
         // Gradient correctness check: loss must decrease substantially.
-        // (Not a tight threshold — this validates the backward pass, not
+        // (Not a tight threshold - this validates the backward pass, not
         // convergence quality.)
         assert!(
             last < first - 1.0,
