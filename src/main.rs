@@ -14,6 +14,7 @@ mod optimizer;
 mod tensor;
 mod tokenizer;
 mod train;
+mod vision;
 mod writer;
 
 fn main() {

@@ -77,6 +77,17 @@ impl Mat {
             *o += x;
         }
     }
+
+    /// Transpose: out has shape `[cols, rows]`.
+    pub fn transpose(&self) -> Mat {
+        let mut out = Mat::zeros(self.cols, self.rows);
+        for r in 0..self.rows {
+            for c in 0..self.cols {
+                out.data[c * self.rows + r] = self.data[r * self.cols + c];
+            }
+        }
+        out
+    }
 }
 
 /// Gradient accumulator for a weight matrix: same shape, zero-init.
@@ -108,5 +119,14 @@ impl Grad {
     #[inline]
     pub fn add(&mut self, r: usize, c: usize, v: f32) {
         self.data[r * self.cols + c] += v;
+    }
+
+    /// Accumulate a dense gradient matrix into self: `self += m`.
+    pub fn add_mat(&mut self, m: &Mat) {
+        debug_assert_eq!(self.rows, m.rows);
+        debug_assert_eq!(self.cols, m.cols);
+        for (o, x) in self.data.iter_mut().zip(m.data.iter()) {
+            *o += x;
+        }
     }
 }

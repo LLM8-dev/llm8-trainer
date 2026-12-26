@@ -12,4 +12,5 @@ pub mod optimizer;
 pub mod tensor;
 pub mod tokenizer;
 pub mod train;
+pub mod vision;
 pub mod writer;

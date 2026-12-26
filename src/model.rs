@@ -8,6 +8,7 @@
 //! Pure f32, no ML crates (Path 2).
 
 use crate::tensor::{Grad, Mat};
+use crate::vision::{VisionSpec, IGNORE_TARGET};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -171,6 +172,27 @@ fn init_params(d: usize, f: usize) -> LayerParams {
     }
 }
 
+/// Vision prefix projection: `[patch_dim, dim]` plus its gradient.
+/// See `design/llm8-vision-design.md` §5.2.
+pub struct VisionHead {
+    pub spec: VisionSpec,
+    pub w_img: Mat,
+    pub g_w_img: Grad,
+}
+
+/// How the bottom embedding gradient is routed back to its parameters
+/// (VIS §5.5).
+pub(crate) enum EmbedRoute<'a> {
+    /// Every row came from `wte`.
+    Text,
+    /// Rows with `row % t < n_img` came from the patch projection.
+    Mixed {
+        n_img: usize,
+        t: usize,
+        patches: &'a Mat,
+    },
+}
+
 pub struct Model {
     pub cfg: Config,
     pub rope: RoPE,
@@ -180,6 +202,8 @@ pub struct Model {
     pub g_wte: Grad,
     pub g_final_norm: Vec<f32>,
     pub layer_grads: Vec<LayerGrads>,
+    /// Present only for models built with `new_with_vision`.
+    pub vision: Option<VisionHead>,
 }
 
 impl Model {
@@ -195,7 +219,22 @@ impl Model {
             g_wte: Grad::zeros(cfg.vocab, d),
             g_final_norm: vec![0.0; d],
             layer_grads: (0..cfg.layers).map(|_| LayerGrads::new(d, f)).collect(),
+            vision: None,
         }
+    }
+
+    /// A model with a vision prefix projection (VIS §3.2, §5.2).
+    pub fn new_with_vision(cfg: &Config, spec: VisionSpec) -> Self {
+        let d = cfg.dim;
+        let mut m = Self::new(cfg);
+        let s = (1.0 / d as f32).sqrt();
+        let pd = spec.patch_dim();
+        m.vision = Some(VisionHead {
+            spec,
+            w_img: Mat::randn(pd, d, s),
+            g_w_img: Grad::zeros(pd, d),
+        });
+        m
     }
 
     pub fn zero_grads(&mut self) {
@@ -203,6 +242,9 @@ impl Model {
         self.g_final_norm.iter_mut().for_each(|v| *v = 0.0);
         for lg in &mut self.layer_grads {
             lg.zero();
+        }
+        if let Some(v) = self.vision.as_mut() {
+            v.g_w_img.zero();
         }
     }
 
@@ -251,6 +293,73 @@ impl Model {
     /// Gradients accumulate into grads. Returns mean CE loss.
     pub fn forward_backward(&mut self, ids: &[usize], targets: &[usize]) -> f32 {
         let d = self.cfg.dim;
+        let n = ids.len();
+        let mut x_emb = Mat::zeros(n, d);
+        for (row, &id) in ids.iter().enumerate() {
+            for c in 0..d {
+                x_emb.data[row * d + c] = self.wte.get(id, c);
+            }
+        }
+        self.forward_backward_dense(&x_emb, ids, targets, EmbedRoute::Text)
+    }
+
+    /// Forward+backward for an image prefix batch (VIS §5.2, §5.5).
+    ///
+    /// `patches` is `[batch * n_img, patch_dim]`; rows with `row % max_seq <
+    /// n_img` are projected patches, all other rows are `wte` lookups.
+    pub fn forward_backward_vision(
+        &mut self,
+        ids: &[usize],
+        targets: &[usize],
+        patches: &Mat,
+        n_img: usize,
+    ) -> f32 {
+        let d = self.cfg.dim;
+        let t = self.cfg.max_seq;
+        let n = ids.len();
+        let batch = n / t;
+        let w_img = match self.vision.as_ref() {
+            Some(v) => v.w_img.clone(),
+            None => panic!("forward_backward_vision: model has no vision head"),
+        };
+        assert_eq!(patches.rows, batch * n_img, "vision: patch rows");
+        assert_eq!(patches.cols, w_img.rows, "vision: patch_dim mismatch");
+        let prefix = Mat::matmul(patches, &w_img); // [batch*n_img, d]
+        let mut x_emb = Mat::zeros(n, d);
+        for row in 0..n {
+            let seq = row / t;
+            let pos = row % t;
+            if pos < n_img {
+                let src = seq * n_img + pos;
+                for c in 0..d {
+                    x_emb.data[row * d + c] = prefix.data[src * d + c];
+                }
+            } else {
+                let id = ids[row];
+                for c in 0..d {
+                    x_emb.data[row * d + c] = self.wte.get(id, c);
+                }
+            }
+        }
+        self.forward_backward_dense(
+            &x_emb,
+            ids,
+            targets,
+            EmbedRoute::Mixed { n_img, t, patches },
+        )
+    }
+
+    /// Dense transformer core: forward and backward over precomputed row
+    /// embeddings. `IGNORE_TARGET` rows are excluded from the loss mean and
+    /// get zero gradient (VIS §5.4, §5.6).
+    fn forward_backward_dense(
+        &mut self,
+        x_emb: &Mat,
+        ids: &[usize],
+        targets: &[usize],
+        route: EmbedRoute<'_>,
+    ) -> f32 {
+        let d = self.cfg.dim;
         let h = self.cfg.heads;
         let hd = d / h;
         let t = self.cfg.max_seq;
@@ -259,20 +368,14 @@ impl Model {
         let f = d * self.cfg.ffn_mult;
         let scale = 1.0 / (hd as f32).sqrt();
         let eps = 1e-5;
-        let inv_n = 1.0 / n as f32;
         let vocab = self.cfg.vocab;
-
-        // ---- embedding ----
-        let mut x_emb = Mat::zeros(n, d);
-        for (row, &id) in ids.iter().enumerate() {
-            for c in 0..d {
-                x_emb.data[row * d + c] = self.wte.get(id, c);
-            }
-        }
+        let count = targets.iter().filter(|&&v| v != IGNORE_TARGET).count();
+        assert!(count > 0, "forward_backward: no counted target rows");
+        let inv_n = 1.0 / count as f32;
 
         // ---- forward, caching per layer ----
         let mut caches: Vec<LayerCache> = Vec::with_capacity(self.cfg.layers);
-        let mut x = x_emb;
+        let mut x = x_emb.clone();
 
         for li in 0..self.cfg.layers {
             let lay = &self.params[li];
@@ -401,11 +504,14 @@ impl Model {
             h_normed.data[row * d..(row + 1) * d].copy_from_slice(&v);
         }
 
-        // ---- loss + d_logits (scaled by 1/n) ----
+        // ---- loss + d_logits (scaled by 1/count) ----
         let mut loss = 0.0f32;
         let mut d_logits = Mat::zeros(n, vocab);
         for row in 0..n {
             let tgt = targets[row];
+            if tgt == IGNORE_TARGET {
+                continue;
+            }
             let mut mx = f32::NEG_INFINITY;
             let mut logits_row = vec![0.0f32; vocab];
             for v in 0..vocab {
@@ -672,9 +778,38 @@ impl Model {
         //   2. output path: g_wte[v]   += d_logits[row,v] * h_normed[row]
         // The output path was previously missing, so tied-embedding rows not
         // present in the batch got no gradient.
-        for (row, &id) in ids.iter().enumerate() {
-            for c in 0..d {
-                self.g_wte.add(id, c, dx.data[row * d + c]);
+        //
+        // Vision (VIS §5.5): image rows route to g_w_img instead of g_wte.
+        match route {
+            EmbedRoute::Text => {
+                for (row, &id) in ids.iter().enumerate() {
+                    for c in 0..d {
+                        self.g_wte.add(id, c, dx.data[row * d + c]);
+                    }
+                }
+            }
+            EmbedRoute::Mixed { n_img, t, patches } => {
+                let mut dx_img = Mat::zeros(l * n_img, d);
+                for row in 0..n {
+                    let seq = row / t;
+                    let pos = row % t;
+                    if pos < n_img {
+                        let dst = seq * n_img + pos;
+                        for c in 0..d {
+                            dx_img.data[dst * d + c] = dx.data[row * d + c];
+                        }
+                    } else {
+                        let id = ids[row];
+                        for c in 0..d {
+                            self.g_wte.add(id, c, dx.data[row * d + c]);
+                        }
+                    }
+                }
+                // dW_img += patches^T @ dx_img
+                let dw = Mat::matmul(&patches.transpose(), &dx_img);
+                if let Some(v) = self.vision.as_mut() {
+                    v.g_w_img.add_mat(&dw);
+                }
             }
         }
         for row in 0..n {
