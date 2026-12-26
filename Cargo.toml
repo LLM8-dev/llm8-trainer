@@ -24,4 +24,5 @@ path = "src/main.rs"
 rand = "0.8"
 memmap2 = "0.9"
 # Kernel dependency pinned by git tag (LLM8 repo split - no local path deps).
-cuda = { git = "https://github.com/LLM8-dev/llm8-cuda", tag = "cuda-v0.1.0" }
+# cuda-v0.2.0 carries the vision prefix support kernels (VIS-2).
+cuda = { git = "https://github.com/LLM8-dev/llm8-cuda", tag = "cuda-v0.2.0" }

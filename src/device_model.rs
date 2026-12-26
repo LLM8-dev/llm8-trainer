@@ -14,6 +14,8 @@ use cuda::kernels::{AdamW, Attention, MatmulEx, RmsNorm, Rope, Softmax, Support,
 use cuda::{Device, GpuBuffer};
 
 use crate::model::{Config, Model};
+use crate::tensor::Mat;
+use crate::vision::VisionSpec;
 
 /// AdamW hyper-parameters (host side; the update itself runs on device).
 #[derive(Debug, Clone, Copy)]
@@ -109,6 +111,15 @@ pub struct DeviceLayer {
     v_n2: GpuBuffer,
 }
 
+/// Device-resident vision prefix projection (`design/llm8-vision-design.md` §6.2).
+pub struct DeviceVision {
+    pub spec: VisionSpec,
+    pub w_img: GpuBuffer,
+    pub g_w_img: GpuBuffer,
+    m_w_img: GpuBuffer,
+    v_w_img: GpuBuffer,
+}
+
 /// Device-resident model plus the kernels that operate on it.
 pub struct DeviceModel {
     pub dev: Device,
@@ -118,6 +129,8 @@ pub struct DeviceModel {
     pub final_norm: GpuBuffer,
     pub g_wte: GpuBuffer,
     pub g_final_norm: GpuBuffer,
+    /// Present when the CPU model carries a vision head.
+    pub vision: Option<DeviceVision>,
     m_wte: GpuBuffer,
     v_wte: GpuBuffer,
     m_fn: GpuBuffer,
@@ -130,6 +143,14 @@ pub struct DeviceModel {
     swiglu: SwiGlu,
     aw: AdamW,
     sup: Support,
+}
+
+/// Borrowed inputs needed for the vision prefix gradient inside the core.
+struct VisionBackward<'a> {
+    patches: &'a Mat,
+    d_patches: &'a GpuBuffer,
+    n_img: usize,
+    pd: usize,
 }
 
 impl DeviceModel {
@@ -184,6 +205,20 @@ impl DeviceModel {
             });
         }
 
+        let vision = match cpu.vision.as_ref() {
+            Some(vh) => {
+                let n = vh.w_img.rows * vh.w_img.cols;
+                Some(DeviceVision {
+                    spec: vh.spec,
+                    w_img: GpuBuffer::from_slice(&dev, &vh.w_img.data)?,
+                    g_w_img: GpuBuffer::zeros(&dev, n)?,
+                    m_w_img: GpuBuffer::zeros(&dev, n)?,
+                    v_w_img: GpuBuffer::zeros(&dev, n)?,
+                })
+            }
+            None => None,
+        };
+
         Ok(Self {
             cfg,
             wte: GpuBuffer::from_slice(&dev, &cpu.wte.data)?,
@@ -191,6 +226,7 @@ impl DeviceModel {
             final_norm: GpuBuffer::from_slice(&dev, &cpu.final_norm)?,
             g_wte: GpuBuffer::zeros(&dev, v * d)?,
             g_final_norm: GpuBuffer::zeros(&dev, d)?,
+            vision,
             m_wte: GpuBuffer::zeros(&dev, v * d)?,
             v_wte: GpuBuffer::zeros(&dev, v * d)?,
             m_fn: GpuBuffer::zeros(&dev, d)?,
@@ -220,26 +256,110 @@ impl DeviceModel {
     /// gradients are left in the `g_*` buffers ready for `adamw_update`.
     pub fn forward_backward(&mut self, ids: &[usize], targets: &[usize]) -> Result<f32, String> {
         let cfg = self.cfg.clone();
-        let (d, h, f, t, vocab) = (
-            cfg.dim,
-            cfg.heads,
-            cfg.dim * cfg.ffn_mult,
-            cfg.max_seq,
-            cfg.vocab,
-        );
+        let t = cfg.max_seq;
+        let d = cfg.dim;
+        let ids_i32: Vec<i32> = ids.iter().map(|&v| v as i32).collect();
+        let x = self.sup.gather(&self.dev, &self.wte, &ids_i32, d)?;
+        let tgts: Vec<i32> = targets.iter().map(|&v| v as i32).collect();
+        let n = ids.len();
+        self.forward_backward_dense(x, &ids_i32, &tgts, n, t, n, None)
+    }
+
+    /// Device forward + backward with a vision prefix (VIS §6.2). `patches`
+    /// is `[batch * n_img, patch_dim]`; rows with `pos < n_img` take their
+    /// embedding from the patch projection, the rest from `wte`.
+    pub fn forward_backward_vision(
+        &mut self,
+        ids: &[usize],
+        targets: &[usize],
+        patches: &Mat,
+    ) -> Result<f32, String> {
+        let cfg = self.cfg.clone();
+        let t = cfg.max_seq;
+        let d = cfg.dim;
+        let batch = ids.len() / t;
+        let spec = match self.vision.as_ref() {
+            Some(v) => v.spec,
+            None => return Err("forward_backward_vision: no vision head".into()),
+        };
+        let n_img = spec.n_img();
+        let pd = spec.patch_dim();
+        assert_eq!(patches.rows, batch * n_img, "vision: patch rows");
+        assert_eq!(patches.cols, pd, "vision: patch_dim mismatch");
+
+        let d_patches = GpuBuffer::from_slice(&self.dev, &patches.data)?;
+        let prefix = self.mm.forward(
+            &self.dev,
+            &d_patches,
+            &self.vision.as_ref().unwrap().w_img,
+            batch * n_img,
+            pd,
+            d,
+            false,
+            false,
+        )?;
+        let ids_i32: Vec<i32> = ids.iter().map(|&v| v as i32).collect();
+        let x = self.sup.gather_mixed(
+            &self.dev,
+            &self.wte,
+            &ids_i32,
+            &prefix,
+            ids.len(),
+            d,
+            t,
+            n_img,
+        )?;
+        // Ignored rows carry -1 on the device path (VIS §5.4).
+        let tgts: Vec<i32> = targets
+            .iter()
+            .map(|&v| {
+                if v == crate::vision::IGNORE_TARGET {
+                    -1
+                } else {
+                    v as i32
+                }
+            })
+            .collect();
+        let count = tgts.iter().filter(|&&v| v >= 0).count();
+        assert!(count > 0, "vision: no counted target rows");
+        let n = ids.len();
+        self.forward_backward_dense(
+            x,
+            &ids_i32,
+            &tgts,
+            n,
+            t,
+            count,
+            Some(VisionBackward {
+                patches,
+                d_patches: &d_patches,
+                n_img,
+                pd,
+            }),
+        )
+    }
+
+    /// Shared device forward + backward core. `count` is the number of
+    /// counted target rows (`tgts[v] < 0` rows are ignored); `vision` is
+    /// present when the input had an image prefix.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_backward_dense(
+        &mut self,
+        x: GpuBuffer,
+        ids_i32: &[i32],
+        tgts: &[i32],
+        n: usize,
+        t: usize,
+        count: usize,
+        vision: Option<VisionBackward<'_>>,
+    ) -> Result<f32, String> {
+        let cfg = self.cfg.clone();
+        let (d, h, f, vocab) = (cfg.dim, cfg.heads, cfg.dim * cfg.ffn_mult, cfg.vocab);
         let hd = d / h;
-        let rows = ids.len();
-        let l = rows / t;
-        let n = l * t;
+        let l = n / t;
         let eps = 1e-5f32;
         let dev = &self.dev;
-
-        // embedding lookup on host (one H2D per distinct row is wasteful; a
-        // gather kernel would be better, but this is correct and clear)
-        // Embedding lookup stays on device: gathering on the host meant
-        // downloading the whole wte matrix every step.
-        let ids_i32: Vec<i32> = ids.iter().map(|&v| v as i32).collect();
-        let mut x = self.sup.gather(dev, &self.wte, &ids_i32, d)?;
+        let mut x = x;
 
         struct Cache {
             x_in: GpuBuffer,
@@ -318,15 +438,21 @@ impl DeviceModel {
         // (Downloading the whole [n, vocab] logits matrix every step forced a
         // sync and moved ~6 MB over PCIe at this config.)
         let mut loss_sum = GpuBuffer::zeros(dev, 1)?;
-        let tgts: Vec<i32> = targets.iter().map(|&v| v as i32).collect();
         self.sup
-            .ce_loss_sum(dev, &logits, &tgts, &mut loss_sum, n, vocab)?;
+            .ce_loss_sum_ign(dev, &logits, tgts, &mut loss_sum, n, vocab)?;
         let loss_host = loss_sum.to_vec(dev)?;
-        let loss = loss_host[0] / n as f32;
+        let loss = loss_host[0] / count as f32;
 
         let mut d_logits = GpuBuffer::zeros(dev, n * vocab)?;
-        self.sup
-            .ce_dlogits(dev, &logits, &tgts, &mut d_logits, n, vocab, 1.0 / n as f32)?;
+        self.sup.ce_dlogits_ign(
+            dev,
+            &logits,
+            tgts,
+            &mut d_logits,
+            n,
+            vocab,
+            1.0 / count as f32,
+        )?;
 
         // output-head path for g_wte: d_logits^T @ h_final -> [vocab, d]
         self.g_wte = self
@@ -451,9 +577,35 @@ impl DeviceModel {
             self.layers[li].g_w2 = g_w2;
         }
 
-        // input-embedding path: scatter dx into g_wte rows, on device
-        self.sup
-            .scatter_add(dev, &dx, &ids_i32, &mut self.g_wte, d)?;
+        // input-embedding path. With a vision prefix, image rows route to
+        // g_w_img instead of g_wte (VIS §5.5, §6.2).
+        match vision {
+            None => {
+                self.sup
+                    .scatter_add(dev, &dx, ids_i32, &mut self.g_wte, d)?;
+            }
+            Some(vb) => {
+                self.sup
+                    .scatter_mixed(dev, &dx, ids_i32, &mut self.g_wte, n, d, t, vb.n_img)?;
+                // dW_img = patches^T @ dx_img
+                let dx_img = self.sup.collect_prefix_rows(dev, &dx, n, d, t, vb.n_img)?;
+                let n_img_rows = (n / t) * vb.n_img;
+                let g_w_img = self.mm.forward(
+                    dev,
+                    vb.d_patches,
+                    &dx_img,
+                    vb.pd,
+                    n_img_rows,
+                    d,
+                    true,
+                    false,
+                )?;
+                if let Some(v) = self.vision.as_mut() {
+                    v.g_w_img = g_w_img;
+                }
+                let _ = vb.patches;
+            }
+        }
 
         Ok(loss)
     }
@@ -500,6 +652,23 @@ impl DeviceModel {
         // mutating weights and moments.
         for l in self.layers.iter_mut() {
             Self::step_layer(&self.aw, dev, l, lr, b1, b2, eps, wd, bc1, bc2)?;
+        }
+        // vision prefix projection (VIS §6.2)
+        if let Some(v) = self.vision.as_mut() {
+            self.aw.step(
+                dev,
+                &mut v.w_img,
+                &v.g_w_img,
+                &mut v.m_w_img,
+                &mut v.v_w_img,
+                lr,
+                b1,
+                b2,
+                eps,
+                wd,
+                bc1,
+                bc2,
+            )?;
         }
         Ok(())
     }
@@ -630,11 +799,44 @@ impl DeviceModel {
         Ok(loss)
     }
 
+    /// Full vision training step (VIS §6.2): prefix forward+backward, then
+    /// AdamW including `w_img`.
+    pub fn train_step_vision(
+        &mut self,
+        ids: &[usize],
+        targets: &[usize],
+        patches: &Mat,
+        opt: &mut OptParams,
+    ) -> Result<f32, String> {
+        let loss = self.forward_backward_vision(ids, targets, patches)?;
+        self.adamw_update(opt)?;
+        Ok(loss)
+    }
+
+    /// Held-out vision loss (no parameter update).
+    pub fn eval_loss_vision(
+        &mut self,
+        ids: &[usize],
+        targets: &[usize],
+        patches: &Mat,
+    ) -> Result<f32, String> {
+        self.forward_backward_vision(ids, targets, patches)
+    }
+
     /// Copy all parameters back to a CPU model.
     pub fn to_cpu(&self) -> Result<Model, String> {
         let mut cpu = Model::new(&self.cfg);
         cpu.wte.data = self.wte.to_vec(&self.dev)?;
         cpu.final_norm = self.final_norm.to_vec(&self.dev)?;
+        if let Some(v) = self.vision.as_ref() {
+            let mut head = crate::model::VisionHead {
+                spec: v.spec,
+                w_img: Mat::zeros(v.spec.patch_dim(), self.cfg.dim),
+                g_w_img: crate::tensor::Grad::zeros(v.spec.patch_dim(), self.cfg.dim),
+            };
+            head.w_img.data = v.w_img.to_vec(&self.dev)?;
+            cpu.vision = Some(head);
+        }
         for (cl, dl) in cpu.params.iter_mut().zip(self.layers.iter()) {
             cl.w_qkv.data = dl.w_qkv.to_vec(&self.dev)?;
             cl.w_o.data = dl.w_o.to_vec(&self.dev)?;
