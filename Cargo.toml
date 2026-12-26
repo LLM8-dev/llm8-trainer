@@ -21,7 +21,7 @@ name = "trainer"
 path = "src/main.rs"
 
 [dependencies]
-rand = "0.8"
+rand = "0.10"
 memmap2 = "0.9"
 # Kernel dependency pinned by git tag (LLM8 repo split - no local path deps).
 # cuda-v0.2.0 carries the vision prefix support kernels (VIS-2);
