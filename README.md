@@ -2,8 +2,10 @@
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Hand-written transformer for llm8: train on a Rust code corpus, score
-teacher-forced accuracy, and generate Rust verified with `cargo check`.
+Hand-written transformer for llm8: train on a plain-text corpus, score
+teacher-forced accuracy, and generate samples. The trainer is
+language-agnostic; the bundled corpus is Rust source code and the optional
+`--check` gate compiles generated Rust with `cargo check`.
 
 ## 1. Architecture
 
@@ -32,10 +34,11 @@ cargo test --release --test bench_step -- --nocapture
 ```
 
 `data/` and `models/` are local artifacts (gitignored). Corpora are produced
-by `llm8-corpus`; seed-derived smoke text reads `smoke_corpus.py` output.
-`--check` writes generated code into a scratch crate under `/tmp` and runs
-`cargo check`. The writer strips the `// task: <name>` corpus header and
-truncates at the first balanced `}` before checking.
+by `llm8-corpus`; the bundled extractors sample Rust source, while any
+plain-text file works as `--data`. `--check` writes generated code into a
+scratch crate under `/tmp` and runs `cargo check`; the writer strips the
+`// task: <name>` corpus header and truncates at the first balanced `}`
+before checking. Omit `--check` for non-code corpora.
 
 ## 3. Verification gates
 
