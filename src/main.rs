@@ -24,6 +24,8 @@ fn main() {
         writer::run(&argv[2..]);
     } else if argv.get(1).map(|s| s.as_str()) == Some("score") {
         writer::score(&argv[2..]);
+    } else if argv.get(1).map(|s| s.as_str()) == Some("caption") {
+        vision::caption(&argv[2..]);
     } else {
         train::run();
     }

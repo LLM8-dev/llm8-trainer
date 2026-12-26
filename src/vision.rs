@@ -20,6 +20,10 @@ use crate::tokenizer::Tokenizer;
 /// Kept out of the vocabulary; the device path sends `-1` for these rows.
 pub const IGNORE_TARGET: usize = usize::MAX;
 
+/// Beginning-of-sequence id: the separator between the image prefix and the
+/// caption (`design/llm8-vision-design.md` §4.2). Id 0 is the text path's BOS.
+pub const BOS_ID: usize = 0;
+
 /// Dataset file magic (`vision.dat`, VIS §4.4).
 const MAGIC: &[u8; 8] = b"LLM8VIS1";
 
@@ -222,9 +226,9 @@ pub fn make_batch(
     spec.validate()?;
     let n_img = spec.n_img();
     let pd = spec.patch_dim();
-    if max_seq < n_img + 2 {
+    if max_seq < n_img + 3 {
         return Err(format!(
-            "max_seq {max_seq} too small for {n_img} image rows plus a caption"
+            "max_seq {max_seq} too small for {n_img} image rows, a BOS row and a caption"
         ));
     }
     let mut patch_data = Vec::with_capacity(samples.len() * n_img * pd);
@@ -241,8 +245,12 @@ pub fn make_batch(
         }
         patchify_into(spec, &s.pixels, &mut patch_data);
         let cap = tok.encode(&s.caption);
-        if cap.is_empty() {
-            return Err("batch: empty caption".into());
+        if cap.len() < 2 {
+            return Err(format!(
+                "batch: caption {:?} encodes to {} token(s); need at least 2 for a next-token target (lower --vocab or add caption text)",
+                s.caption,
+                cap.len()
+            ));
         }
         if n_img + cap.len() > max_seq {
             return Err(format!(
@@ -255,16 +263,26 @@ pub fn make_batch(
             ids.push(img_id);
             targets.push(IGNORE_TARGET);
         }
-        for (i, &c) in cap.iter().enumerate() {
-            ids.push(c);
-            if i + 1 < cap.len() {
-                targets.push(cap[i + 1]);
-                count += 1;
+        // BOS separator: the caption tokens are not the first counted targets
+        // otherwise, so a BOS row sits between the prefix and the caption
+        // (same convention as the text path, where every document starts with
+        // token 0).
+        //
+        // The last caption row's target is PAD so the model learns when to
+        // stop; generation ends on the first PAD. Padding rows after it are
+        // ignored.
+        let cap_seq: Vec<usize> = std::iter::once(BOS_ID).chain(cap.iter().copied()).collect();
+        let cap_rows = cap_seq.len();
+        for i in 0..cap_rows {
+            ids.push(cap_seq[i]);
+            if i + 1 < cap_rows {
+                targets.push(cap_seq[i + 1]);
             } else {
-                targets.push(IGNORE_TARGET);
+                targets.push(pad_id);
             }
+            count += 1;
         }
-        for _ in (n_img + cap.len())..max_seq {
+        for _ in (n_img + cap_rows)..max_seq {
             ids.push(pad_id);
             targets.push(IGNORE_TARGET);
         }
@@ -282,6 +300,250 @@ pub fn make_batch(
         targets,
         count,
     })
+}
+
+/// Read a PGM (P5) or PPM (P6) file with maxval 255 into normalized pixels
+/// in [-1, 1] (`design/llm8-vision-design.md` §7.2).
+pub fn read_pnm(path: &Path) -> Result<(usize, usize, usize, Vec<f32>), String> {
+    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let p5 = data.starts_with(b"P5");
+    let p6 = data.starts_with(b"P6");
+    if !p5 && !p6 {
+        return Err(format!("{}: expected P5 or P6", path.display()));
+    }
+    let channels = if p5 { 1 } else { 3 };
+    let mut tokens: Vec<usize> = Vec::with_capacity(3);
+    let mut i = 2usize;
+    while tokens.len() < 3 {
+        while i < data.len() && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i < data.len() && data[i] == b'#' {
+            while i < data.len() && data[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < data.len() && !matches!(data[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        let tok = std::str::from_utf8(&data[start..i])
+            .map_err(|_| format!("{}: bad header token", path.display()))?;
+        tokens.push(
+            tok.parse::<usize>()
+                .map_err(|_| format!("{}: bad header number", path.display()))?,
+        );
+    }
+    // exactly one whitespace byte separates maxval from the binary payload
+    i += 1;
+    let (w, h, maxval) = (tokens[0], tokens[1], tokens[2]);
+    if maxval != 255 {
+        return Err(format!(
+            "{}: maxval {maxval} unsupported (need 255)",
+            path.display()
+        ));
+    }
+    let need = h * w * channels;
+    if data.len() < i + need {
+        return Err(format!(
+            "{}: truncated payload ({} < {need})",
+            path.display(),
+            data.len() - i
+        ));
+    }
+    let pixels = data[i..i + need]
+        .iter()
+        .map(|&b| b as f32 / 127.5 - 1.0)
+        .collect();
+    Ok((h, w, channels, pixels))
+}
+
+/// Precompute the prefix rows for one image: `[n_img, patch_dim]`.
+pub fn image_prefix(spec: &VisionSpec, pixels: &[f32]) -> Mat {
+    patchify(spec, pixels)
+}
+
+/// Projected prefix embeddings: `patchify(image) @ w_img`, `[n_img, dim]`.
+pub fn project_prefix(spec: &VisionSpec, w_img: &Mat, pixels: &[f32]) -> Mat {
+    let patches = patchify(spec, pixels);
+    Mat::matmul(&patches, w_img)
+}
+
+/// `trainer caption --model <dir> --image <file> [--tokens N] [--expect "..."]`
+/// (`design/llm8-vision-design.md` §7.2).
+///
+/// Reads the image geometry from the checkpoint `config.txt`, computes the
+/// prefix through `w_img`, and samples caption tokens with
+/// `Model::logits_last_prefix` until `PAD` or the token limit.
+pub fn caption(args: &[String]) {
+    use crate::infer::{load_model, read_tokenizer};
+    use std::path::Path as P;
+
+    let mut model_dir = String::from("models/vision");
+    let mut image_path = String::new();
+    let mut from_data = String::new();
+    let mut record = 0usize;
+    let mut max_tokens = 24usize;
+    let mut expect = String::new();
+    let mut temperature = 0.05f32;
+    let mut top_k = 4usize;
+    let mut seed = 1234u64;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                model_dir = args[i].clone();
+            }
+            "--image" => {
+                i += 1;
+                image_path = args[i].clone();
+            }
+            "--from-data" => {
+                i += 1;
+                from_data = args[i].clone();
+            }
+            "--record" => {
+                i += 1;
+                record = args[i].parse().unwrap();
+            }
+            "--tokens" => {
+                i += 1;
+                max_tokens = args[i].parse().unwrap();
+            }
+            "--expect" => {
+                i += 1;
+                expect = args[i].clone();
+            }
+            "--temperature" => {
+                i += 1;
+                temperature = args[i].parse().unwrap();
+            }
+            "--top-k" => {
+                i += 1;
+                top_k = args[i].parse().unwrap();
+            }
+            "--seed" => {
+                i += 1;
+                seed = args[i].parse().unwrap();
+            }
+            other => {
+                eprintln!("caption: unknown flag {other}");
+                return;
+            }
+        }
+        i += 1;
+    }
+
+    let dir = P::new(&model_dir);
+    let model = match load_model(dir) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("cannot load model from {model_dir}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let tok = match read_tokenizer(dir) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("cannot load tokenizer from {model_dir}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let Some(head) = model.vision.as_ref() else {
+        eprintln!("caption: {model_dir} has no vision head (train with --vision)");
+        std::process::exit(1);
+    };
+    let spec = head.spec;
+
+    let pixels: Vec<f32> = if !from_data.is_empty() {
+        match read_dataset(P::new(&from_data)) {
+            Ok((ds_spec, samples)) => {
+                if ds_spec != spec {
+                    eprintln!("caption: dataset geometry {ds_spec:?} != model {spec:?}");
+                    std::process::exit(1);
+                }
+                let Some(s) = samples.get(record) else {
+                    eprintln!("caption: record {record} out of range");
+                    std::process::exit(1);
+                };
+                if !expect.is_empty() {
+                    eprintln!("dataset caption: {}", s.caption);
+                } else {
+                    eprintln!("dataset caption: {}", s.caption);
+                }
+                s.pixels.clone()
+            }
+            Err(e) => {
+                eprintln!("caption: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else if !image_path.is_empty() {
+        match read_pnm(P::new(&image_path)) {
+            Ok((h, w, c, px)) => {
+                if (h, w, c) != (spec.img_h, spec.img_w, spec.img_c) {
+                    eprintln!(
+                        "caption: image {w}x{h}x{c} != model {}x{}x{}",
+                        spec.img_w, spec.img_h, spec.img_c
+                    );
+                    std::process::exit(1);
+                }
+                px
+            }
+            Err(e) => {
+                eprintln!("caption: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        eprintln!("caption: pass --image <file> or --from-data <vision.dat>");
+        std::process::exit(1);
+    };
+
+    let prefix = project_prefix(&spec, &head.w_img, &pixels);
+    // Start from the BOS separator row, exactly as training packs the caption
+    // (VIS §4.2); sampling runs until PAD or the token limit.
+    let pad_id = spec_vocab_pad(&model, &tok);
+    let mut ctx: Vec<usize> = vec![BOS_ID];
+    let mut out: Vec<usize> = Vec::new();
+    let mut rng = crate::infer::XorShift::new(seed);
+    for _ in 0..max_tokens {
+        let logits = model.logits_last_prefix(&prefix, &ctx);
+        // Never sample the image placeholder id.
+        let img_id = tok.vocab_size;
+        let mut logits = logits;
+        if img_id < logits.len() {
+            logits[img_id] = f32::NEG_INFINITY;
+        }
+        let next = crate::infer::sample_pub(&logits, temperature, top_k, &mut rng);
+        if Some(next) == pad_id {
+            break;
+        }
+        out.push(next);
+        ctx.push(next);
+    }
+    let text = tok.decode(&out);
+    println!("{text}");
+    if !expect.is_empty() {
+        let got = text.trim();
+        let want = expect.trim();
+        let pass = got == want;
+        println!("expected: {want}");
+        println!("match: {}", if pass { "PASS" } else { "FAIL" });
+    }
+}
+
+/// The PAD id appended after the tokenizer vocabulary in vision training.
+fn spec_vocab_pad(model: &crate::model::Model, tok: &Tokenizer) -> Option<usize> {
+    let pad = tok.vocab_size + 1;
+    if pad < model.cfg.vocab {
+        Some(pad)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -374,12 +636,15 @@ mod tests {
         assert_eq!(b.ids.len(), 8);
         assert_eq!(b.patches.rows, 4);
         assert_eq!(b.patches.cols, 4);
-        // rows 0..4 image, 4..6 caption, 6..8 padding
+        // rows 0..4 image, 4 BOS, 5 'a', 6 'b' -> PAD, 7 padding
         for r in 0..4 {
             assert_eq!(b.targets[r], IGNORE_TARGET);
         }
-        assert_eq!(b.count, 1);
-        assert_eq!(b.idx_caption_check(4), (b'a' as usize, b'b' as usize));
+        assert_eq!(b.count, 3);
+        assert_eq!(b.idx_caption_check(4), (BOS_ID, b'a' as usize));
+        assert_eq!(b.idx_caption_check(5), (b'a' as usize, b'b' as usize));
+        assert_eq!(b.idx_caption_check(6), (b'b' as usize, pad_id));
+        assert_eq!(b.targets[7], IGNORE_TARGET);
     }
 
     impl ImageBatch {

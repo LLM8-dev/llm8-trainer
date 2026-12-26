@@ -17,6 +17,7 @@ use crate::model::{Config, Model};
 use crate::optimizer::AdamW;
 use crate::tensor::Mat;
 use crate::tokenizer::Tokenizer;
+use crate::vision::{make_batch, read_dataset, VisionSpec};
 
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
@@ -38,6 +39,8 @@ pub fn run() {
     // on the whole thing is O(merges * corpus) and dominates wall-clock time on
     // large corpora, so cap it (sentencepiece does the same).
     let mut tok_bytes = 8_000_000usize;
+    // Vision dataset path (VIS §7.1). Empty means the text path.
+    let mut vision_path = String::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -95,9 +98,33 @@ pub fn run() {
                 i += 1;
                 tok_bytes = args[i].parse().unwrap();
             }
+            "--vision" => {
+                i += 1;
+                vision_path = args[i].clone();
+            }
             _ => {}
         }
         i += 1;
+    }
+
+    if !vision_path.is_empty() {
+        run_vision(
+            &vision_path,
+            &out_dir,
+            steps,
+            batch,
+            vocab_target,
+            lr,
+            wd,
+            dim,
+            heads,
+            layers,
+            max_seq,
+            use_gpu,
+            val_every,
+            val_frac,
+        );
+        return;
     }
 
     eprintln!("loading corpus: {data_path}");
@@ -317,12 +344,249 @@ fn approx_params(cfg: &Config) -> usize {
     cfg.vocab * d + cfg.layers * per_layer + d
 }
 
+/// Vision training path (VIS §7.1): records from `vision.dat`, BPE on the
+/// captions, prefix rows from the patches, ignore-masked caption loss.
+#[allow(clippy::too_many_arguments)]
+fn run_vision(
+    data_path: &str,
+    out_dir: &str,
+    steps: usize,
+    batch: usize,
+    vocab_target: usize,
+    lr: f32,
+    wd: f32,
+    dim: usize,
+    heads: usize,
+    layers: usize,
+    max_seq: usize,
+    use_gpu: bool,
+    val_every: usize,
+    val_frac: f32,
+) {
+    eprintln!("loading vision dataset: {data_path}");
+    let (spec, samples) = read_dataset(Path::new(data_path))
+        .unwrap_or_else(|e| panic!("cannot load {data_path}: {e}"));
+    let n_img = spec.n_img();
+    eprintln!(
+        "vision: {}x{}x{} patch {} -> {n_img} prefix rows, patch_dim {}, {} records",
+        spec.img_h,
+        spec.img_w,
+        spec.img_c,
+        spec.patch,
+        spec.patch_dim(),
+        samples.len()
+    );
+    if max_seq < n_img + 2 {
+        panic!("--seq {max_seq} too small for {n_img} image rows plus a caption");
+    }
+
+    // Tokenizer trains on the captions only; image rows never go through BPE.
+    let caption_text: String = samples
+        .iter()
+        .map(|s| s.caption.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tok = Tokenizer::train(&caption_text, vocab_target);
+    let img_id = tok.vocab_size;
+    let pad_id = tok.vocab_size + 1;
+    eprintln!(
+        "tokenizer vocab: {} (+IMG +PAD = {})",
+        tok.vocab_size,
+        tok.vocab_size + 2
+    );
+
+    let cfg = Config {
+        vocab: tok.vocab_size + 2,
+        dim,
+        heads,
+        layers,
+        max_seq,
+        ffn_mult: 4,
+    };
+    eprintln!(
+        "model: d={} heads={} layers={} max_seq={} (~{}M params)",
+        cfg.dim,
+        cfg.heads,
+        cfg.layers,
+        cfg.max_seq,
+        approx_params(&cfg) as f64 / 1e6
+    );
+
+    // Held-out split: the tail of the record list is validation only.
+    let split = ((samples.len() as f32) * (1.0 - val_frac).clamp(0.5, 0.99)) as usize;
+    let split = split.clamp(1, samples.len().saturating_sub(1).max(1));
+    let (train_samples, val_samples) = samples.split_at(split);
+    eprintln!(
+        "train records: {}  val records: {}",
+        train_samples.len(),
+        val_samples.len()
+    );
+
+    let mut model = Model::new_with_vision(&cfg, spec);
+    let mut opt = AdamW::new(lr, wd);
+
+    let mut gpu: Option<crate::device_model::DeviceModel> = if use_gpu {
+        match crate::device_model::DeviceModel::from_cpu(&model) {
+            Ok(g) => {
+                let (free, _total) = g.dev.mem_info();
+                eprintln!("gpu: {} ({} MiB free)", g.dev.name(), free / 1024 / 1024);
+                Some(g)
+            }
+            Err(e) => panic!("--gpu requested but CUDA is unavailable: {e}"),
+        }
+    } else {
+        None
+    };
+    let mut gopt = crate::device_model::OptParams {
+        lr,
+        beta1: opt.beta1,
+        beta2: opt.beta2,
+        eps: opt.eps,
+        weight_decay: wd,
+        step: 0,
+        total_steps: steps as u32,
+        warmup_steps: (steps as u32 / 20).max(20),
+    };
+
+    // One shuffled record order, cycled; each batch packs `batch` records.
+    let mut order: Vec<usize> = (0..train_samples.len()).collect();
+    let mut rng_state = 0x9E3779B97F4A7C15u64;
+    for i in (1..order.len()).rev() {
+        rng_state ^= rng_state >> 12;
+        rng_state ^= rng_state << 25;
+        rng_state ^= rng_state >> 27;
+        let r = (rng_state.wrapping_mul(0x2545F4914F6CDD1D) >> 33) as usize;
+        let j = r % (i + 1);
+        order.swap(i, j);
+    }
+
+    let start = std::time::Instant::now();
+    for step in 0..steps {
+        let mut batch_samples = Vec::with_capacity(batch);
+        for r in 0..batch {
+            let idx = order[(step * batch + r) % order.len()];
+            batch_samples.push(train_samples[idx].clone());
+        }
+        let b = make_batch(&spec, &tok, &batch_samples, img_id, pad_id, max_seq)
+            .unwrap_or_else(|e| panic!("batch at step {step}: {e}"));
+
+        let loss = if let Some(g) = gpu.as_mut() {
+            g.train_step_vision(&b.ids, &b.targets, &b.patches, &mut gopt)
+                .unwrap_or_else(|e| panic!("gpu vision step failed at {step}: {e}"))
+        } else {
+            model.zero_grads();
+            let loss = model.forward_backward_vision(&b.ids, &b.targets, &b.patches, n_img);
+            opt.begin_step();
+            opt.step_vec("wte", &mut model.wte.data, &model.g_wte.data);
+            opt.step_vec("final_norm", &mut model.final_norm, &model.g_final_norm);
+            for (li, (lp, lg)) in model
+                .params
+                .iter_mut()
+                .zip(model.layer_grads.iter())
+                .enumerate()
+            {
+                opt.step_vec(&format!("l{li}.w_qkv"), &mut lp.w_qkv.data, &lg.w_qkv.data);
+                opt.step_vec(&format!("l{li}.w_o"), &mut lp.w_o.data, &lg.w_o.data);
+                opt.step_vec(&format!("l{li}.norm1"), &mut lp.norm1, &lg.norm1);
+                opt.step_vec(&format!("l{li}.w1"), &mut lp.w1.data, &lg.w1.data);
+                opt.step_vec(&format!("l{li}.w3"), &mut lp.w3.data, &lg.w3.data);
+                opt.step_vec(&format!("l{li}.w2"), &mut lp.w2.data, &lg.w2.data);
+                opt.step_vec(&format!("l{li}.norm2"), &mut lp.norm2, &lg.norm2);
+            }
+            if let Some(v) = model.vision.as_mut() {
+                opt.step_vec("w_img", &mut v.w_img.data, &v.g_w_img.data);
+            }
+            loss
+        };
+
+        if step % 10 == 0 || step == steps - 1 {
+            let elapsed = start.elapsed().as_secs_f64();
+            eprintln!("step {step:>6}  loss {loss:.4}  ({:.1} s)", elapsed);
+        }
+
+        if val_every > 0 && !val_samples.is_empty() && (step % val_every == 0 || step == steps - 1)
+        {
+            let v = vision_validation_loss(
+                &mut model,
+                gpu.as_mut(),
+                &spec,
+                &tok,
+                val_samples,
+                img_id,
+                pad_id,
+                max_seq,
+            );
+            eprintln!("  val  {v:.4}  (held-out, {val_every}-step interval)");
+        }
+    }
+
+    if let Some(g) = gpu.as_ref() {
+        model = g
+            .to_cpu()
+            .unwrap_or_else(|e| panic!("copy weights from gpu: {e}"));
+    }
+
+    let out = Path::new(out_dir);
+    fs::create_dir_all(out).expect("create out dir");
+    save_model(&model, &out.join("weights.bin"));
+    tok.save(out).expect("write tokenizer");
+    let vc = model.vision.as_ref().expect("vision head");
+    fs::write(
+        out.join("config.txt"),
+        format!(
+            "vocab={} dim={} heads={} layers={} max_seq={} ffn_mult={} steps={} vision=1 img_h={} img_w={} img_c={} patch={}\n",
+            cfg.vocab,
+            cfg.dim,
+            cfg.heads,
+            cfg.layers,
+            cfg.max_seq,
+            cfg.ffn_mult,
+            steps,
+            vc.spec.img_h,
+            vc.spec.img_w,
+            vc.spec.img_c,
+            vc.spec.patch
+        ),
+    )
+    .expect("write config");
+    eprintln!("saved vision model to {out_dir}");
+}
+
+/// Mean cross-entropy on held-out vision records (no parameter update).
+#[allow(clippy::too_many_arguments)]
+fn vision_validation_loss(
+    model: &mut Model,
+    mut gpu: Option<&mut crate::device_model::DeviceModel>,
+    spec: &VisionSpec,
+    tok: &Tokenizer,
+    samples: &[crate::vision::VisionSample],
+    img_id: usize,
+    pad_id: usize,
+    max_seq: usize,
+) -> f32 {
+    let take = samples.len().min(4).max(1);
+    let b = match make_batch(spec, tok, &samples[..take], img_id, pad_id, max_seq) {
+        Ok(b) => b,
+        Err(_) => return f32::NAN,
+    };
+    match gpu.as_mut() {
+        Some(g) => g
+            .eval_loss_vision(&b.ids, &b.targets, &b.patches)
+            .unwrap_or(f32::NAN),
+        None => {
+            model.zero_grads();
+            model.forward_backward_vision(&b.ids, &b.targets, &b.patches, spec.n_img())
+        }
+    }
+}
+
 fn save_model(model: &Model, path: &Path) {
     let mut buf: Vec<u8> = Vec::new();
-    // header
+    // header (VIS §4.5: the fourth u32 marks a trailing w_img block)
     buf.extend_from_slice(&(model.cfg.vocab as u32).to_le_bytes());
     buf.extend_from_slice(&(model.cfg.dim as u32).to_le_bytes());
     buf.extend_from_slice(&(model.cfg.layers as u32).to_le_bytes());
+    buf.extend_from_slice(&(model.vision.is_some() as u32).to_le_bytes());
     // weights: wte then per-layer then final norm
     write_f32s(&mut buf, &model.wte.data);
     for lp in &model.params {
@@ -335,6 +599,9 @@ fn save_model(model: &Model, path: &Path) {
         write_f32s(&mut buf, &lp.norm2);
     }
     write_f32s(&mut buf, &model.final_norm);
+    if let Some(v) = model.vision.as_ref() {
+        write_f32s(&mut buf, &v.w_img.data);
+    }
     fs::write(path, buf).expect("write weights");
 }
 

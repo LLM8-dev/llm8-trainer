@@ -148,8 +148,8 @@ fn wte_caption_rows_receive_input_gradients() {
     let (mut model, _sp, batch, n_img) = setup(2027);
     model.zero_grads();
     let _ = model.forward_backward_vision(&batch.ids, &batch.targets, &batch.patches, n_img);
-    // Caption token 'a' sits at row n_img (first caption row).
-    let a = batch.ids[n_img];
+    // Caption token 'a' sits at row n_img + 1 (row n_img is the BOS separator).
+    let a = batch.ids[n_img + 1];
     let row_has_grad =
         |m: &Model, row: usize| (0..m.cfg.dim).any(|c| m.g_wte.data[row * m.cfg.dim + c] != 0.0);
     assert!(row_has_grad(&model, a), "caption token must get input grad");
@@ -198,7 +198,7 @@ fn padding_ids_do_not_change_the_loss() {
     // looked up into the loss, and causality keeps it out of earlier rows.
     let mut ids = batch.ids.clone();
     let pad = batch.ids[batch.ids.len() - 1];
-    for r in (n_img + 2)..batch.ids.len() {
+    for r in (n_img + 3)..batch.ids.len() {
         ids[r] = if pad == 60 { 61 } else { 60 };
     }
     model.zero_grads();

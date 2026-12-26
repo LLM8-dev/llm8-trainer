@@ -17,6 +17,9 @@ language-agnostic; the bundled corpus is Rust source code and the optional
 - `tokenizer_roundtrip.rs` guards the length-prefixed binary tokenizer path.
 - `--gpu` moves the whole step to the device through the kernels in
   `llm8-cuda`, pinned here by git tag; there is deliberately no CPU fallback.
+- `--vision <vision.dat>` adds an image prefix: patches `w_img`-projected to
+  `dim`, a BOS separator row, then the caption with an ignore-masked loss
+  (`design/llm8-vision-design.md`). Same CPU and device paths.
 
 ## 2. Commands
 
@@ -31,6 +34,14 @@ cargo run --release -- write --model models/tiny \
 cargo run --release -- score --model models/tiny --text "// task: square "
 cargo test --test gpu_step -- --nocapture
 cargo test --release --test bench_step -- --nocapture
+# vision: tiny six-shape demo (needs data/vision.dat from image_corpus.py)
+cargo run --release -- --vision data/vision.dat --out models/vision \
+        --steps 800 --batch 4 --vocab 256 --dim 64 --heads 4 --layers 2 --seq 40 --lr 3e-3
+cargo run --release -- caption --model models/vision \
+        --from-data data/vision.dat --record 0 --expect "shape=square brightness=low"
+cargo test --test vision_gradcheck -- --nocapture
+cargo test --test vision_overfit -- --nocapture
+cargo test --test gpu_vision_step -- --nocapture
 ```
 
 `data/` and `models/` are local artifacts (gitignored). Corpora are produced
@@ -51,6 +62,9 @@ before checking. Omit `--check` for non-code corpora.
 | `tests/multi_step.rs` | Repeated GPU steps do not diverge from CPU |
 | `tests/multi_step_wide.rs` | Wide-shape variant of the multi-step gate |
 | `tests/bench_step.rs` | End-to-end GPU vs CPU speedup (`make bench-step`) |
+| `tests/vision_gradcheck.rs` | `w_img` finite differences, ignore mask, embedding routing |
+| `tests/vision_overfit.rs` | Tiny image/caption pair learns and reproduces captions |
+| `tests/gpu_vision_step.rs` | Vision GPU step matches CPU (loss, `g_w_img`, `g_wte`, layer grads) |
 
 GPU tests skip with a diagnostic when no CUDA device is present.
 
